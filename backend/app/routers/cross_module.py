@@ -3,7 +3,9 @@ from __future__ import annotations
 from typing import Any
 
 from fastapi import APIRouter, HTTPException
-from app.services import SERVICES, service_for
+from pydantic import BaseModel, Field
+from app.services import SERVICES, env_risk, service_for
+from app.store import store
 
 router = APIRouter(prefix="/api/cross", tags=["跨模块协作"])
 
@@ -77,13 +79,108 @@ def treatment_validation(entry_id: int) -> dict[str, Any]:
 
 
 @router.get("/env-to-risk")
-def env_to_risk() -> dict[str, Any]:
-    """环境监测→风险防控：环境异常自动触发风险风险记录。"""
+def env_to_risk(
+    zone: str | None = None,
+    observation_ids: str | None = None,
+) -> dict[str, Any]:
+    """环境监测→风险防控：按区域触发（或重放找回）环境风险办理单。"""
+    return _trigger_environment_risk(zone, observation_ids)
+
+
+class EnvRiskTrigger(BaseModel):
+    zone: str | None = None
+    observation_ids: list[int] = Field(default_factory=list)
+    # 也接受直接重放监测页面提交的一批观测内容
+    observations: list[dict[str, Any]] = Field(default_factory=list)
+
+
+@router.post("/env-to-risk")
+def env_to_risk_post(payload: EnvRiskTrigger) -> dict[str, Any]:
+    """同一批超限观测重复提交时只产生一张办理单，重试返回已登记的单。"""
+    ids = list(payload.observation_ids)
+    if not ids and payload.observations:
+        ids = _observation_ids_from_payload(payload.observations)
+    return _trigger_environment_risk(payload.zone, ids)
+
+
+@router.post("/environment/{entry_id}/risk")
+def observation_risk(entry_id: int) -> dict[str, Any]:
+    """单条监测记录的办理单回查：返回它关联的办理单和确认历史。"""
+    env_svc = service_for("environment")
+    if env_svc is None:
+        raise HTTPException(404, "环境监测模块不存在")
+    return {"observation_id": entry_id, "orders": env_svc.risk_orders(entry_id)}
+
+
+@router.get("/risk-orders")
+def risk_orders(
+    zone: str | None = None,
+    status: str | None = None,
+    actionable: bool = False,
+) -> dict[str, Any]:
+    """环境风险办理单清单，可供监测页面回查复核结论。"""
+    rt_svc = service_for("risk_control")
+    if rt_svc is None:
+        raise HTTPException(404, "风险防控模块不存在")
+    orders = env_risk.environment_orders(
+        zone=zone, status=status, only_actionable=actionable)
+    return {"items": [env_risk.order_snapshot(order) for order in orders], "total": len(orders)}
+
+
+@router.get("/risk-orders/{risk_id}")
+def risk_order_detail(risk_id: int) -> dict[str, Any]:
+    rt_svc = service_for("risk_control")
+    if rt_svc is None:
+        raise HTTPException(404, "风险防控模块不存在")
+    order = rt_svc.environment_order(risk_id)
+    if order is None:
+        raise HTTPException(404, f"环境风险办理单 {risk_id} 不存在或不是环境触发")
+    observations = []
+    for obs_id in order.get("历史覆盖观测") or []:
+        row = store.find("environment", int(obs_id))
+        if row is not None:
+            observations.append(row)
+    retest_id = env_risk._to_int(order.get("复测记录"))
+    retest = store.find("environment", retest_id) if retest_id else None
+    return {"order": order, "observations": observations, "retest": retest}
+
+
+def _observation_ids_from_payload(observations: list[dict[str, Any]]) -> list[int]:
+    ids: list[int] = []
+    for item in observations:
+        obs_id = env_risk._to_int(item.get("id") or item.get("观测编号"))
+        if obs_id:
+            ids.append(obs_id)
+            continue
+        zone = str(item.get("监测区域") or "").strip()
+        date_text = str(item.get("监测日期") or "").strip()
+        temp = str(item.get("温度") or "").strip()
+        humidity = str(item.get("湿度") or "").strip()
+        for row in store.rows("environment"):
+            if (
+                str(row.get("监测区域") or "").strip() == zone
+                and str(row.get("监测日期") or "").strip() == date_text
+                and str(row.get("温度") or "").strip() == temp
+                and str(row.get("湿度") or "").strip() == humidity
+            ):
+                ids.append(int(row.get("id", 0) or 0))
+                break
+    return ids
+
+
+def _trigger_environment_risk(zone: str | None, observation_ids) -> dict[str, Any]:
     rt_svc = service_for("risk_control")
     if not rt_svc or not hasattr(rt_svc, 'trigger_from_environment'):
         raise HTTPException(404, "必需模块不存在或方法未实现")
-    result = rt_svc.trigger_from_environment()
-    return result
+    ids: list[int] = []
+    if isinstance(observation_ids, str):
+        for item in observation_ids.replace("，", ",").split(","):
+            item = item.strip()
+            if item.isdigit():
+                ids.append(int(item))
+    elif observation_ids:
+        ids = [env_risk._to_int(item) for item in observation_ids if env_risk._to_int(item)]
+    return rt_svc.trigger_from_environment(zone=zone or None, observation_ids=ids or None)
 
 
 @router.get("/cross-risks")

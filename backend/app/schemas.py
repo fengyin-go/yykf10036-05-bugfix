@@ -29,3 +29,5 @@ class EntryPayload(BaseModel):
 class ActionPayload(BaseModel):
     action: str
     remark: str | None = None
+    # 复测、忽略、确认等动作需要随动作提交业务字段（温度/湿度/忽略原因等）。
+    values: dict[str, Any] = Field(default_factory=dict)

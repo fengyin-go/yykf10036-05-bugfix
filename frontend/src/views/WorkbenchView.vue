@@ -15,6 +15,13 @@
       </div>
     </header>
 
+    <EnvironmentRiskPanel
+      v-if="showsRiskPanel"
+      ref="riskPanel"
+      :zone="riskZone"
+      @updated="reload"
+    />
+
     <div class="stat-row">
       <article v-for="item in stats" :key="item.label" class="stat-card">
         <span class="stat-label">{{ item.label }}</span>
@@ -41,6 +48,7 @@
       <thead>
         <tr>
           <th v-for="column in meta.fields" :key="column">{{ column }}</th>
+          <th v-for="column in extraFields" :key="column">{{ column }}</th>
           <th>当前状态</th>
           <th>可执行动作</th>
         </tr>
@@ -48,6 +56,7 @@
       <tbody>
         <tr v-for="row in rows" :key="String(row.id)" :data-testid="`row-${row.id}`" :data-status="String(row.status)">
           <td v-for="column in meta.fields" :key="column">{{ row[column] ?? '—' }}</td>
+          <td v-for="column in extraFields" :key="column">{{ row[column] ?? '—' }}</td>
           <td>{{ row.status }}</td>
           <td class="row-actions">
             <button
@@ -63,7 +72,7 @@
           </td>
         </tr>
         <tr v-if="!rows.length">
-          <td :colspan="meta.fields.length + 2" class="empty-state">
+          <td :colspan="meta.fields.length + extraFields.length + 2" class="empty-state">
             暂无{{ meta.name }}数据，可先登记{{ meta.entity }}
           </td>
         </tr>
@@ -88,7 +97,10 @@
 
     <footer class="page-foot">
       <span>共 {{ total }} 条{{ meta.name }}记录</span>
-      <span v-if="errorMessage" class="error-text">{{ errorMessage }}</span>
+      <div>
+        <span v-if="noticeMessage" class="notice-text" data-testid="notice-text">{{ noticeMessage }}</span>
+        <span v-if="errorMessage" class="error-text">{{ errorMessage }}</span>
+      </div>
     </footer>
   </section>
 </template>
@@ -104,12 +116,27 @@ import {
   runAction as applyAction,
 } from '@/api/backend-service'
 import type { EntryRow } from '@/data/types'
+import EnvironmentRiskPanel from '@/views/EnvironmentRiskPanel.vue'
 
 const props = defineProps<{ moduleKey: string }>()
 const meta = moduleMeta(props.moduleKey)
 const rows = ref<EntryRow[]>([])
 const total = ref(0)
+const riskPanel = ref<InstanceType<typeof EnvironmentRiskPanel> | null>(null)
 const errorMessage = ref('')
+const noticeMessage = ref('')
+// 环境监测页和风险防控页都要能回看环境风险办理单与复测结论。
+const showsRiskPanel = computed(() => ['environment', 'risk_control'].includes(meta.key))
+// 环境监测清单直接带出关联办理单与复测结论；风险防控清单带出办理单号和确认人。
+const extraFields = computed(() => {
+  if (meta.key === 'environment') return ['关联办理单', '复测结论']
+  if (meta.key === 'risk_control') return ['环境风险办理单号', '历史确认人']
+  return []
+})
+const riskZone = computed(() => {
+  const zone = filters.value['监测区域'] ?? filters.value['防控对象']
+  return typeof zone === 'string' ? zone : ''
+})
 const filters = ref<Record<string, string>>({})
 const filterFields = meta.fields.slice(0, 3)
 const showCreate = ref(false)
@@ -153,11 +180,15 @@ function openCreate() {
 async function submitCreate() {
   creating.value = true
   errorMessage.value = ''
+  noticeMessage.value = ''
   try {
     const result = await createEntry(meta.key, createValues.value)
     if (!result.ok) throw new Error(result.message)
     showCreate.value = false
+    // 重试/重放同一笔观测时后端返回原记录，这里如实回显，不再多出一张草稿。
+    noticeMessage.value = result.message
     await reload()
+    await riskPanel.value?.reload()
   } catch (error) {
     errorMessage.value = error instanceof Error ? error.message : '登记失败'
   } finally {
@@ -165,19 +196,45 @@ async function submitCreate() {
   }
 }
 
+function actionValues(action: string, row: EntryRow): Record<string, string> {
+  if (action === '忽略波动' || action === '登记忽略原因') {
+    return {
+      '忽略原因': window.prompt('请填写忽略原因', '开门作业瞬时波动') ?? '',
+      '操作人': window.prompt('登记人', '值班员') ?? '',
+    }
+  }
+  if (action === '确认记录' || action === '确认措施') {
+    const operator = window.prompt('确认人', '值班员') ?? ''
+    return operator ? { '确认人': operator } : {}
+  }
+  if (action === '登记复测') {
+    const baseTemp = row['温度'] ?? row['复测温度'] ?? '21'
+    const baseHumidity = row['湿度'] ?? row['复测湿度'] ?? '55'
+    return {
+      '温度': window.prompt('复测温度（°C）', String(baseTemp)) ?? '',
+      '湿度': window.prompt('复测湿度（%）', String(baseHumidity)) ?? '',
+      '监测日期': window.prompt('复测日期（YYYY-MM-DD）', new Date().toISOString().slice(0, 10)) ?? '',
+      '操作人': window.prompt('复测人', '值班员') ?? '',
+    }
+  }
+  return {}
+}
+
 async function runAction(action: string, row: EntryRow) {
   errorMessage.value = ''
+  noticeMessage.value = ''
   try {
-    const result = await applyAction(meta.key, Number(row.id), action)
+    const result = await applyAction(meta.key, Number(row.id), action, actionValues(action, row))
     if (!result.ok) throw new Error(result.message)
+    noticeMessage.value = result.message
     await reload()
+    await riskPanel.value?.reload()
   } catch (error) {
     errorMessage.value = error instanceof Error ? error.message : '操作失败'
   }
 }
 
 async function reload() {
-  errorMessage.value = ''
   try {
     const payload = await listEntries(meta.key, filters.value)
     rows.value = payload.items
